@@ -111,35 +111,37 @@ export default function App() {
     } catch {}
   }, []);
 
-  // Handle Google OAuth callback from URL redirect params
+  // Handle Google OAuth callback from HttpOnly session cookie
   useEffect(() => {
     try {
       const searchParams = new URLSearchParams(window.location.search);
       if (searchParams.get('login') === 'google') {
-        const email = searchParams.get('email') || '';
-        const name = searchParams.get('name') || email;
-        const avatar = searchParams.get('avatar') || '';
-        const role = (searchParams.get('role') || 'user') as any;
-        const tier = (searchParams.get('tier') || 'starter') as any;
-        const id = searchParams.get('id') || ('usr_g_' + Date.now().toString(36));
-        const monthlyTokens = parseInt(searchParams.get('monthly_tokens') || '0', 10);
-        const additionalTokens = parseInt(searchParams.get('additional_tokens') || '0', 10);
-
-        const googleUser: UserProfile = {
-          id,
-          username: email.split('@')[0],
-          name,
-          email,
-          role,
-          tier,
-          avatar: avatar || name.slice(0, 2).toUpperCase(),
-          createdAt: new Date().toISOString().slice(0, 10),
-          monthlyTokens,
-          additionalTokens,
-        };
-        handleLoginSuccess(googleUser);
-        setToastMessage(`Selamat datang, ${name}! Berhasil masuk via Akun Google.`);
         window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
+        fetch('/api/user/profile', { credentials: 'same-origin' })
+          .then((res) => (res.ok ? res.json() : null))
+          .then((liveData) => {
+            if (liveData && liveData.id) {
+              const googleUser: UserProfile = {
+                id: liveData.id,
+                username: liveData.username || (liveData.email || '').split('@')[0],
+                name: liveData.name || liveData.email || 'Pengguna',
+                email: liveData.email || '',
+                role: (liveData.role || 'user') as any,
+                tier: (liveData.tier || 'starter') as any,
+                avatar: liveData.avatar || (liveData.name || 'US').slice(0, 2).toUpperCase(),
+                createdAt: new Date().toISOString().slice(0, 10),
+                monthlyTokens: liveData.monthlyTokens ?? 0,
+                additionalTokens: liveData.additionalTokens ?? 0,
+              };
+              handleLoginSuccess(googleUser);
+              setToastMessage(`Selamat datang, ${googleUser.name}! Berhasil masuk via Akun Google.`);
+            } else {
+              setToastMessage('Gagal memverifikasi sesi login Google. Silakan coba lagi.');
+            }
+          })
+          .catch(() => {
+            setToastMessage('Gagal terhubung ke server saat memverifikasi login Google.');
+          });
       } else if (searchParams.get('auth_error')) {
         setToastMessage(`Gagal login Google: ${searchParams.get('auth_error')}`);
         window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
@@ -149,38 +151,46 @@ export default function App() {
     }
   }, [handleLoginSuccess]);
 
-  // Sync live user profile & tokens from database periodically or on load
+  // Sync live user profile & tokens from server session cookie on load
   useEffect(() => {
-    if (!user?.id && !user?.email) return;
-    const reqId = user.id;
-    const reqEmail = user.email;
     const fetchLiveProfile = async () => {
       try {
-        const param = reqId ? `id=${encodeURIComponent(reqId)}` : `email=${encodeURIComponent(reqEmail)}`;
-        const res = await fetch(`/api/user/profile?${param}`);
+        const res = await fetch('/api/user/profile', { credentials: 'same-origin' });
         if (res.ok) {
           const liveData = await res.json();
-          setUser((prev) => {
-            if (!prev) return null;
-            if (liveData.id && prev.id && liveData.id !== prev.id) return prev;
-            if (liveData.email && prev.email && liveData.email.toLowerCase() !== prev.email.toLowerCase()) return prev;
-            const updated = {
-              ...prev,
-              role: liveData.role || prev.role,
-              tier: liveData.tier || prev.tier,
-              monthlyTokens: liveData.monthlyTokens !== undefined ? liveData.monthlyTokens : prev.monthlyTokens,
-              additionalTokens: liveData.additionalTokens !== undefined ? liveData.additionalTokens : prev.additionalTokens,
-            };
-            localStorage.setItem('ps-auth-session-v2', JSON.stringify(updated));
-            return updated;
-          });
+          if (liveData && liveData.id) {
+            setUser((prev) => {
+              const updated: UserProfile = {
+                id: liveData.id,
+                username: liveData.username || prev?.username || (liveData.email || '').split('@')[0],
+                name: liveData.name || prev?.name || liveData.email,
+                email: liveData.email || prev?.email || '',
+                role: liveData.role || prev?.role || 'user',
+                tier: liveData.tier || prev?.tier || 'starter',
+                avatar: liveData.avatar || prev?.avatar || (liveData.name || 'US').slice(0, 2).toUpperCase(),
+                createdAt: prev?.createdAt || new Date().toISOString().slice(0, 10),
+                monthlyTokens: liveData.monthlyTokens !== undefined ? liveData.monthlyTokens : (prev?.monthlyTokens ?? 0),
+                additionalTokens: liveData.additionalTokens !== undefined ? liveData.additionalTokens : (prev?.additionalTokens ?? 0),
+              };
+              try {
+                localStorage.setItem('ps-auth-session-v2', JSON.stringify(updated));
+              } catch {}
+              return updated;
+            });
+          }
+        } else if (res.status === 401) {
+          // Clear stale localStorage session if server cookie expired/missing
+          setUser(null);
+          try {
+            localStorage.removeItem('ps-auth-session-v2');
+          } catch {}
         }
       } catch (e) {
         console.warn('Sync profile error:', e);
       }
     };
     fetchLiveProfile();
-  }, [user?.id, user?.email, proMonthlyTokens]);
+  }, [user?.id, proMonthlyTokens]);
 
   const handleUpdateTokens = useCallback((rem: { monthly?: number; additional?: number; total?: number }) => {
     if (!rem) return;
@@ -199,6 +209,7 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(() => {
+    fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
     setUser(null);
     try {
       localStorage.removeItem('ps-auth-session-v2');

@@ -29,6 +29,11 @@ TTL_INTRADAY = 30 * 60                       # 30 Menit untuk chart intraday 1D
 def _get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=20, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=15000")
+    except Exception:
+        pass
     return conn
 
 

@@ -1,4 +1,5 @@
 import http.server
+import http.cookies
 import socketserver
 import json
 import os
@@ -7,6 +8,9 @@ import time
 import socket
 import requests
 import hashlib
+import hmac
+import base64
+import secrets
 import sqlite3
 import csv
 import io
@@ -63,11 +67,132 @@ load_env_file()
 GOOGLE_CLIENT_ID = os.getenv('GOOGLE_CLIENT_ID', '').strip()
 GOOGLE_CLIENT_SECRET = os.getenv('GOOGLE_CLIENT_SECRET', '').strip()
 
+SESSION_COOKIE_NAME = 'ps_session'
+SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 hari
+_SESSION_SECRET_CACHE = None
+
+def _get_db_conn():
+    db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
+    con = sqlite3.connect(db_path, timeout=20)
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA busy_timeout=15000")
+    except Exception:
+        pass
+    return con
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.scrypt(password.encode('utf-8'), salt=salt, n=16384, r=8, p=1)
+    return f"scrypt${salt.hex()}${dk.hex()}"
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    if not password or not stored_hash or not stored_hash.startswith('scrypt$'):
+        return False
+    try:
+        _, salt_hex, dk_hex = stored_hash.split('$', 2)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+        actual = hashlib.scrypt(password.encode('utf-8'), salt=salt, n=16384, r=8, p=1)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+def get_session_secret() -> bytes:
+    global _SESSION_SECRET_CACHE
+    if _SESSION_SECRET_CACHE:
+        return _SESSION_SECRET_CACHE
+    env_sec = os.getenv('SESSION_SECRET', '').strip()
+    if env_sec and len(env_sec) >= 16:
+        _SESSION_SECRET_CACHE = env_sec.encode('utf-8')
+        return _SESSION_SECRET_CACHE
+    try:
+        con = _get_db_conn()
+        cur = con.cursor()
+        cur.execute("CREATE TABLE IF NOT EXISTS system_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)")
+        cur.execute("SELECT value FROM system_settings WHERE key='session_secret'")
+        row = cur.fetchone()
+        if row and row[0]:
+            sec_val = row[0]
+        else:
+            sec_val = secrets.token_hex(32)
+            now_str = time.strftime('%d %b %Y, %H:%M WIB')
+            cur.execute("INSERT OR REPLACE INTO system_settings (key, value, updated_at) VALUES ('session_secret', ?, ?)", (sec_val, now_str))
+            con.commit()
+        con.close()
+        _SESSION_SECRET_CACHE = sec_val.encode('utf-8')
+        return _SESSION_SECRET_CACHE
+    except Exception:
+        _SESSION_SECRET_CACHE = secrets.token_bytes(32)
+        return _SESSION_SECRET_CACHE
+
+def create_session_token(user_id: str, email: str) -> str:
+    payload = {
+        'uid': user_id,
+        'email': email,
+        'exp': int(time.time()) + SESSION_TTL_SECONDS
+    }
+    raw = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    b64_payload = base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+    sig = hmac.new(get_session_secret(), b64_payload.encode('ascii'), hashlib.sha256).digest()
+    b64_sig = base64.urlsafe_b64encode(sig).decode('ascii').rstrip('=')
+    return f"{b64_payload}.{b64_sig}"
+
+def verify_session_token(token: str):
+    if not token or '.' not in token:
+        return None
+    try:
+        b64_payload, b64_sig = token.split('.', 1)
+        expected_sig = hmac.new(get_session_secret(), b64_payload.encode('ascii'), hashlib.sha256).digest()
+        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode('ascii').rstrip('=')
+        if not hmac.compare_digest(b64_sig, expected_b64):
+            return None
+        padded = b64_payload + '=' * (-len(b64_payload) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode('utf-8'))
+        if int(payload.get('exp', 0)) < int(time.time()):
+            return None
+        if not payload.get('uid'):
+            return None
+        return payload
+    except Exception:
+        return None
+
+def get_user_by_id(user_id: str):
+    if not user_id:
+        return None
+    try:
+        con = _get_db_conn()
+        cur = con.cursor()
+        cur.execute("""
+            SELECT id, username, name, email, role, tier, avatar, status, monthly_tokens, additional_tokens
+            FROM users WHERE id=?
+        """, (user_id,))
+        row = cur.fetchone()
+        con.close()
+        if not row:
+            return None
+        role = row[4] or 'user'
+        tier = row[5] or 'starter'
+        return {
+            'id': row[0],
+            'username': row[1],
+            'name': row[2],
+            'email': row[3],
+            'role': role,
+            'tier': tier,
+            'avatar': row[6],
+            'status': row[7] or 'active',
+            'monthlyTokens': row[8] if row[8] is not None else (get_pro_monthly_quota() if tier == 'pro' else 0),
+            'additionalTokens': row[9] if row[9] is not None else 0
+        }
+    except Exception as e:
+        print(f"[get_user_by_id error] {e}")
+        return None
+
 # User database table management
 def init_users_table():
     try:
-        db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-        con = sqlite3.connect(db_path)
+        con = _get_db_conn()
         con.execute('''
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
@@ -82,7 +207,8 @@ def init_users_table():
                 last_login TEXT,
                 created_at TEXT,
                 monthly_tokens INTEGER DEFAULT 30,
-                additional_tokens INTEGER DEFAULT 0
+                additional_tokens INTEGER DEFAULT 0,
+                password_hash TEXT
             )
         ''')
         cur = con.cursor()
@@ -92,15 +218,28 @@ def init_users_table():
             con.execute("ALTER TABLE users ADD COLUMN monthly_tokens INTEGER DEFAULT 30")
         if 'additional_tokens' not in cols:
             con.execute("ALTER TABLE users ADD COLUMN additional_tokens INTEGER DEFAULT 0")
+        if 'password_hash' not in cols:
+            con.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+
+        admin_pw = os.getenv('ADMIN_PASSWORD', 'admin123')
+        bisma_pw = os.getenv('BISMA_PASSWORD', 'trader123')
 
         con.execute('''
-            INSERT OR IGNORE INTO users (id, username, name, email, role, tier, avatar, auth_provider, status, last_login, created_at, monthly_tokens, additional_tokens)
-            VALUES ('usr_admin', 'admin', 'Super Administrator', 'admin@pintarsaham.id', 'super admin', 'institutional', 'AD', 'system', 'active', 'Hari ini, 19:04 WIB', '2026-01-01', 100, 0)
-        ''')
+            INSERT OR IGNORE INTO users (id, username, name, email, role, tier, avatar, auth_provider, status, last_login, created_at, monthly_tokens, additional_tokens, password_hash)
+            VALUES ('usr_admin', 'admin', 'Super Administrator', 'admin@pintarsaham.id', 'super admin', 'institutional', 'AD', 'system', 'active', 'Hari ini, 19:04 WIB', '2026-01-01', 100, 0, ?)
+        ''', (hash_password(admin_pw),))
         con.execute('''
-            INSERT OR IGNORE INTO users (id, username, name, email, role, tier, avatar, auth_provider, status, last_login, created_at, monthly_tokens, additional_tokens)
-            VALUES ('usr_bisma', 'bisma', 'Bisma Yoga', 'bismayoga432@gmail.com', 'admin', 'pro', 'BY', 'system', 'active', 'Hari ini, 18:49 WIB', '2026-02-15', 30, 0)
-        ''')
+            INSERT OR IGNORE INTO users (id, username, name, email, role, tier, avatar, auth_provider, status, last_login, created_at, monthly_tokens, additional_tokens, password_hash)
+            VALUES ('usr_bisma', 'bisma', 'Bisma Yoga', 'bismayoga432@gmail.com', 'admin', 'pro', 'BY', 'system', 'active', 'Hari ini, 18:49 WIB', '2026-02-15', 30, 0, ?)
+        ''', (hash_password(bisma_pw),))
+
+        # Backfill password hash untuk akun default lama yang belum punya hash
+        cur.execute("SELECT id, password_hash FROM users WHERE id IN ('usr_admin', 'usr_bisma')")
+        for uid, pwh in cur.fetchall():
+            if not pwh:
+                default_pw = admin_pw if uid == 'usr_admin' else bisma_pw
+                con.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(default_pw), uid))
+
         con.commit()
         con.close()
     except Exception as e:
@@ -253,26 +392,24 @@ def upsert_user(email, name, picture, sub, auth_provider='google'):
 
 def is_user_pro_or_admin(user_id=None, email=None):
     if not user_id and not email:
-        return True  # Default internal instance memiliki hak akses Pro/Admin
+        return False
     try:
-        db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-        con = sqlite3.connect(db_path)
+        con = _get_db_conn()
         cur = con.cursor()
         if user_id:
-            cur.execute("SELECT role, tier, username FROM users WHERE id=? OR LOWER(username)=? OR LOWER(id)=?", (user_id, str(user_id).lower(), str(user_id).lower()))
+            cur.execute("SELECT role, tier, status FROM users WHERE id=?", (user_id,))
         else:
-            cur.execute("SELECT role, tier, username FROM users WHERE LOWER(email)=?", (str(email).lower(),))
+            cur.execute("SELECT role, tier, status FROM users WHERE LOWER(email)=?", (str(email).lower(),))
         row = cur.fetchone()
         con.close()
         if not row:
-            if user_id in ('usr_admin', 'admin') or (email and 'admin' in str(email).lower()):
-                return True
             return False
-        role, tier, uname = row
+        role, tier, status = row
+        if str(status or 'active').lower().strip() == 'suspended':
+            return False
         role_str = str(role or '').lower().strip()
         tier_str = str(tier or '').lower().strip()
-        uname_str = str(uname or '').lower().strip()
-        if 'admin' in role_str or tier_str in ('pro', 'institutional') or uname_str in ('admin', 'bisma'):
+        if 'admin' in role_str or tier_str in ('pro', 'institutional'):
             return True
         return False
     except Exception:
@@ -280,32 +417,33 @@ def is_user_pro_or_admin(user_id=None, email=None):
 
 def check_and_consume_token(user_id=None, email=None):
     """
-    Memeriksa izin kuota token pengguna:
-    - Admin / Super Admin (termasuk usr_admin / admin / bisma): bypass gratis tanpa batas kuota!
-    - Pro / Institutional: potong token bulanan/tambahan jika ada.
-    - Default fallback untuk host / administrator lokal: Izinkan akses penuh.
+    Memeriksa izin kuota token pengguna yang sudah terautentikasi (fail-closed):
+    - Tidak terautentikasi -> tolak.
+    - Admin / Super Admin / Institutional -> bebas batas kuota.
+    - Pro -> potong token bulanan/tambahan jika tersedia.
+    - Starter / Free / kuota habis / DB error -> tolak.
     Returns: (is_allowed: bool, err_message: str, remaining_tokens: dict)
     """
     if not user_id and not email:
-        user_id = 'usr_admin'
+        return False, "Sesi login diperlukan untuk menggunakan fitur AI. Silakan masuk terlebih dahulu.", {"monthly": 0, "additional": 0, "total": 0}
 
     try:
-        db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-        con = sqlite3.connect(db_path)
+        con = _get_db_conn()
         cur = con.cursor()
         if user_id:
-            cur.execute("SELECT id, role, tier, monthly_tokens, additional_tokens FROM users WHERE id=? OR LOWER(username)=? OR LOWER(id)=?", (user_id, str(user_id).lower(), str(user_id).lower()))
+            cur.execute("SELECT id, role, tier, status, monthly_tokens, additional_tokens FROM users WHERE id=?", (user_id,))
         else:
-            cur.execute("SELECT id, role, tier, monthly_tokens, additional_tokens FROM users WHERE LOWER(email)=?", (str(email).lower(),))
+            cur.execute("SELECT id, role, tier, status, monthly_tokens, additional_tokens FROM users WHERE LOWER(email)=?", (str(email).lower(),))
         row = cur.fetchone()
         if not row:
-            if user_id in ('usr_admin', 'admin') or (email and 'admin' in str(email).lower()):
-                con.close()
-                return True, "", {"monthly": 100, "additional": 50, "total": 150}
             con.close()
             return False, "Akun pengguna tidak ditemukan dalam database.", {"monthly": 0, "additional": 0, "total": 0}
 
-        uid, role, tier, monthly, additional = row
+        uid, role, tier, status, monthly, additional = row
+        if str(status or 'active').lower().strip() == 'suspended':
+            con.close()
+            return False, "Akun Anda sedang ditangguhkan (Suspended). Silakan hubungi administrator.", {"monthly": 0, "additional": 0, "total": 0}
+
         role_str = str(role or '').lower().strip()
         tier_str = str(tier or '').lower().strip()
         monthly = monthly if monthly is not None else (100 if 'admin' in role_str else 30 if tier_str == 'pro' else 0)
@@ -313,7 +451,7 @@ def check_and_consume_token(user_id=None, email=None):
         total = monthly + additional
 
         # Administrator & Super Admin bebas akses tanpa pemotongan kuota token
-        if 'admin' in role_str or uid in ('usr_admin', 'usr_bisma') or tier_str == 'institutional':
+        if 'admin' in role_str or tier_str == 'institutional':
             con.close()
             return True, "", {"monthly": monthly, "additional": additional, "total": total}
 
@@ -334,7 +472,7 @@ def check_and_consume_token(user_id=None, email=None):
         return True, "", {"monthly": monthly, "additional": additional, "total": monthly + additional}
     except Exception as e:
         print(f"[check_and_consume_token error] {e}")
-        return True, "", {"monthly": 100, "additional": 50, "total": 150}
+        return False, "Terjadi gangguan sistem saat memverifikasi kuota token. Silakan coba lagi.", {"monthly": 0, "additional": 0, "total": 0}
 
 def get_data_file(filename):
     for d in (DATA_DIR, BASE_DIR, BACKEND_DIR):
@@ -430,11 +568,91 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
         static_dir = FRONTEND_DIST if os.path.exists(FRONTEND_DIST) else BASE_DIR
         super().__init__(*args, directory=static_dir, **kwargs)
 
+    def _is_https_request(self) -> bool:
+        proto = (self.headers.get('X-Forwarded-Proto') or '').lower().strip()
+        if proto:
+            return proto == 'https'
+        host = (self.headers.get('Host') or '').lower()
+        return not ('localhost' in host or '127.0.0.1' in host or '202.10.47.34' in host)
+
+    def _build_session_cookie(self, token: str) -> str:
+        parts = [
+            f"{SESSION_COOKIE_NAME}={token}",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            f"Max-Age={SESSION_TTL_SECONDS}",
+        ]
+        if self._is_https_request():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _build_clear_session_cookie(self) -> str:
+        parts = [
+            f"{SESSION_COOKIE_NAME}=",
+            "Path=/",
+            "HttpOnly",
+            "SameSite=Lax",
+            "Max-Age=0",
+        ]
+        if self._is_https_request():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def _get_cookie(self, name: str):
+        raw_cookie = self.headers.get('Cookie')
+        if not raw_cookie:
+            return None
+        try:
+            c = http.cookies.SimpleCookie()
+            c.load(raw_cookie)
+            if name in c:
+                return c[name].value
+        except Exception:
+            pass
+        return None
+
+    def _get_auth_user(self):
+        token = self._get_cookie(SESSION_COOKIE_NAME)
+        if not token:
+            auth_hdr = self.headers.get('Authorization', '')
+            if auth_hdr.startswith('Bearer '):
+                token = auth_hdr[7:].strip()
+        if not token:
+            return None
+        claims = verify_session_token(token)
+        if not claims:
+            return None
+        user = get_user_by_id(claims.get('uid'))
+        if not user or str(user.get('status', 'active')).lower() == 'suspended':
+            return None
+        return user
+
+    def _send_json(self, status_code: int, data, extra_headers=None):
+        payload = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        self.send_response(status_code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(payload)))
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _require_admin(self):
+        user = self._get_auth_user()
+        if not user:
+            self._send_json(401, {'error': 'Autentikasi admin diperlukan. Silakan login terlebih dahulu.'})
+            return None
+        if 'admin' not in str(user.get('role', '')).lower():
+            self._send_json(403, {'error': 'Akses ditolak. Hanya administrator yang diizinkan.'})
+            return None
+        return user
+
     def do_OPTIONS(self):
         self.send_response(204)
-        self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', '*')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
         self.end_headers()
 
     def do_GET(self):
@@ -543,21 +761,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as e:
                 print(f"[API Error /api/stock {ticker}] {e}")
                 fallback_data = existing_item if 'existing_item' in locals() and existing_item else {'ticker': ticker, 'name': ticker, 'price': 0, 'ohlc': []}
-                payload = json.dumps(fallback_data).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-                err_payload = json.dumps({'error': str(e), 'ticker': ticker}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(200, fallback_data)
                 return
 
         # 2b. API: /api/intraday (Chart Daily / 1 Hari Menit-demi-Menit dari Invezgo API, Hemat Request)
@@ -623,40 +827,39 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(err_payload)
                 return
 
-        # 2b-admin. API: Download SQLite Database & Export CSV
+        # 2b-admin. API: Download SQLite Database & Export CSV (Admin Only)
         if path == "/api/admin/download-db":
-            db_path = os.path.join(os.path.dirname(__file__), "..", "data", "pintarsaham.db")
-            if not os.path.exists(db_path):
-                db_path = "/root/PS_AI/data/pintarsaham.db"
+            if not self._require_admin():
+                return
+            db_path = os.path.join(DATA_DIR, "pintarsaham.db")
             if os.path.exists(db_path):
                 with open(db_path, "rb") as db_f:
                     db_bytes = db_f.read()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-sqlite3")
                 self.send_header("Content-Disposition", "attachment; filename=\"pintarsaham.db\"")
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Content-Length", str(len(db_bytes)))
                 self.end_headers()
                 self.wfile.write(db_bytes)
                 return
             else:
-                self.send_error(404, "Database file not found")
+                self._send_json(404, {"error": "Database file not found"})
                 return
 
         if path == "/api/admin/export-csv":
+            if not self._require_admin():
+                return
             tbl = query.get("table", ["market_quotes"])[0]
             allowed = ["company_details", "market_quotes", "corporate_calendar", "shareholder_networks", "financial_insights", "users"]
             if tbl not in allowed:
                 tbl = "market_quotes"
-            db_path = os.path.join(os.path.dirname(__file__), "..", "data", "pintarsaham.db")
-            if not os.path.exists(db_path):
-                db_path = "/root/PS_AI/data/pintarsaham.db"
             try:
-                con = sqlite3.connect(db_path)
+                con = _get_db_conn()
                 cur = con.cursor()
                 cur.execute(f"PRAGMA table_info({tbl})")
-                cols = [r[1] for r in cur.fetchall()]
-                cur.execute(f"SELECT * FROM {tbl}")
+                cols = [r[1] for r in cur.fetchall() if r[1] != "password_hash"]
+                col_list = ", ".join(cols)
+                cur.execute(f"SELECT {col_list} FROM {tbl}")
                 rows = cur.fetchall()
                 con.close()
 
@@ -670,44 +873,40 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
                 self.send_header("Content-Disposition", f"attachment; filename=\"{tbl}.csv\"")
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Content-Length", str(len(csv_payload)))
                 self.end_headers()
                 self.wfile.write(csv_payload)
                 return
             except Exception as e:
                 print(f"[Export CSV Error] {e}")
-                self.send_error(500, f"Export CSV error: {e}")
+                self._send_json(500, {"error": "Gagal mengekspor data CSV."})
                 return
 
         # 2b-auth. Google OAuth Config & Endpoints
         if path == '/api/auth/config':
-            cfg = {'googleClientId': GOOGLE_CLIENT_ID}
-            payload = json.dumps(cfg).encode('utf-8')
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.send_header('Content-Length', str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send_json(200, {'googleClientId': GOOGLE_CLIENT_ID})
             return
 
         if path == '/api/auth/google/login':
-            host = self.headers.get('Host') or 'pintarsaham.202.10.47.34.nip.io'
-            scheme = self.headers.get('X-Forwarded-Proto', '')
-            if not scheme:
-                scheme = 'http' if ('localhost' in host or '127.0.0.1' in host or '202.10.47.34' in host) else 'https'
+            host = self.headers.get('Host') or 'localhost:8080'
+            scheme = 'https' if self._is_https_request() else 'http'
             redirect_uri = f"{scheme}://{host}/api/auth/google/callback"
+            oauth_state = secrets.token_urlsafe(24)
             params = {
                 'client_id': GOOGLE_CLIENT_ID,
                 'redirect_uri': redirect_uri,
                 'response_type': 'code',
                 'scope': 'openid email profile',
                 'access_type': 'offline',
-                'prompt': 'select_account'
+                'prompt': 'select_account',
+                'state': oauth_state
             }
             auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urllib.parse.urlencode(params)}"
+            state_cookie = f"ps_oauth_state={oauth_state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600"
+            if self._is_https_request():
+                state_cookie += "; Secure"
             self.send_response(302)
+            self.send_header('Set-Cookie', state_cookie)
             self.send_header('Location', auth_url)
             self.end_headers()
             return
@@ -721,17 +920,22 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
             code = query.get('code', [None])[0]
+            req_state = query.get('state', [None])[0]
+            cookie_state = self._get_cookie('ps_oauth_state')
             if not code:
                 self.send_response(302)
                 self.send_header('Location', "/?auth_error=No%20code%20provided")
                 self.end_headers()
                 return
+            if not req_state or not cookie_state or not hmac.compare_digest(req_state, cookie_state):
+                self.send_response(302)
+                self.send_header('Location', "/?auth_error=Invalid%20OAuth%20state")
+                self.end_headers()
+                return
 
             try:
-                host = self.headers.get('Host') or 'pintarsaham.202.10.47.34.nip.io'
-                scheme = self.headers.get('X-Forwarded-Proto', '')
-                if not scheme:
-                    scheme = 'http' if ('localhost' in host or '127.0.0.1' in host or '202.10.47.34' in host) else 'https'
+                host = self.headers.get('Host') or 'localhost:8080'
+                scheme = 'https' if self._is_https_request() else 'http'
                 redirect_uri = f"{scheme}://{host}/api/auth/google/callback"
 
                 token_resp = requests.post(
@@ -746,7 +950,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                     timeout=10
                 )
                 if token_resp.status_code != 200:
-                    raise Exception(f"Token exchange failed: {token_resp.text}")
+                    raise Exception(f"Token exchange failed: {token_resp.status_code}")
 
                 token_data = token_resp.json()
                 access_token = token_data.get('access_token')
@@ -758,7 +962,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                     timeout=8
                 )
                 if userinfo_resp.status_code != 200:
-                    raise Exception(f"Userinfo fetch failed: {userinfo_resp.text}")
+                    raise Exception(f"Userinfo fetch failed: {userinfo_resp.status_code}")
 
                 g_user = userinfo_resp.json()
                 email = g_user.get('email', '')
@@ -767,61 +971,46 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 sub = g_user.get('sub', '')
 
                 user_profile = upsert_user(email, name, picture, sub, auth_provider='google')
-                redirect_target = (
-                    f"/?login=google&email={urllib.parse.quote(email)}&"
-                    f"name={urllib.parse.quote(name)}&"
-                    f"avatar={urllib.parse.quote(picture)}&"
-                    f"role={urllib.parse.quote(user_profile['role'])}&"
-                    f"tier={urllib.parse.quote(user_profile['tier'])}&"
-                    f"monthly_tokens={user_profile.get('monthly_tokens', 30)}&"
-                    f"additional_tokens={user_profile.get('additional_tokens', 0)}&"
-                    f"id={user_profile['id']}"
-                )
+                session_token = create_session_token(user_profile['id'], email)
+                clear_state_cookie = "ps_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
                 self.send_response(302)
-                self.send_header('Location', redirect_target)
+                self.send_header('Set-Cookie', self._build_session_cookie(session_token))
+                self.send_header('Set-Cookie', clear_state_cookie)
+                self.send_header('Location', "/?login=google")
                 self.end_headers()
                 return
             except Exception as e:
                 print(f"[OAuth Callback Error] {e}")
                 self.send_response(302)
-                self.send_header('Location', f"/?auth_error={urllib.parse.quote(str(e))}")
+                self.send_header('Location', "/?auth_error=Login%20Google%20gagal")
                 self.end_headers()
                 return
 
-        # 2b-admin-settings. Get settings
+        # 2b-admin-settings. Get settings (contact is public, /api/admin/settings requires admin)
         if path in ('/api/settings/contact', '/api/admin/settings'):
+            if path == '/api/admin/settings' and not self._require_admin():
+                return
             try:
                 settings = get_system_settings()
-                payload = json.dumps({
+                self._send_json(200, {
                     'whatsapp': settings.get('admin_whatsapp', '6281234567890'),
                     'whatsappDisplay': settings.get('admin_whatsapp_display', '+62 812-3456-7890'),
                     'email': settings.get('admin_email', 'support@pintarsaham.id'),
                     'waMessageTemplate': settings.get('admin_wa_message_template', ''),
                     'proMonthlyTokens': int(settings.get('pro_monthly_tokens', 30)),
-                }).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                })
                 return
             except Exception as e:
                 print(f"[API settings error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': 'Gagal memuat pengaturan sistem.'})
                 return
 
-        # 2b-admin-users. List users from database
+        # 2b-admin-users. List users from database (Admin Only)
         if path == '/api/admin/users':
+            if not self._require_admin():
+                return
             try:
-                db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-                con = sqlite3.connect(db_path)
+                con = _get_db_conn()
                 cur = con.cursor()
                 cur.execute("SELECT id, name, email, role, tier, status, last_login, monthly_tokens, additional_tokens FROM users ORDER BY created_at DESC")
                 rows = cur.fetchall()
@@ -840,77 +1029,26 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                         'monthlyTokens': r[7] if r[7] is not None else (pro_quota if r[4] == 'pro' else 0),
                         'additionalTokens': r[8] if r[8] is not None else 0
                     })
-                payload = json.dumps(users_out).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                self._send_json(200, users_out)
                 return
             except Exception as e:
                 print(f"[API /api/admin/users error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': 'Gagal memuat daftar pengguna.'})
                 return
 
-        # 2b-user-profile. Get live profile & token quota for authenticated user
-        if path == '/api/user/profile':
+        # 2b-user-profile. Get live profile & token quota for authenticated user (Session Cookie / Bearer)
+        if path in ('/api/user/profile', '/api/auth/me'):
             try:
                 check_and_run_monthly_reset()
-                user_id = query.get('id', [None])[0]
-                email = query.get('email', [None])[0]
-                if not user_id and not email:
-                    self.send_response(401)
-                    self.end_headers()
+                auth_user = self._get_auth_user()
+                if not auth_user:
+                    self._send_json(401, {'error': 'Sesi tidak valid atau sudah berakhir.'})
                     return
-                db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-                con = sqlite3.connect(db_path)
-                cur = con.cursor()
-                if user_id:
-                    cur.execute("SELECT id, username, name, email, role, tier, avatar, status, monthly_tokens, additional_tokens FROM users WHERE id=?", (user_id,))
-                else:
-                    cur.execute("SELECT id, username, name, email, role, tier, avatar, status, monthly_tokens, additional_tokens FROM users WHERE email=?", (email,))
-                row = cur.fetchone()
-                con.close()
-                if not row:
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                user_res = {
-                    'id': row[0],
-                    'username': row[1],
-                    'name': row[2],
-                    'email': row[3],
-                    'role': row[4] or 'user',
-                    'tier': row[5] or 'starter',
-                    'avatar': row[6],
-                    'status': row[7] or 'active',
-                    'monthlyTokens': row[8] if row[8] is not None else (get_pro_monthly_quota() if row[5] == 'pro' else 0),
-                    'additionalTokens': row[9] if row[9] is not None else 0
-                }
-                payload = json.dumps(user_res).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                self._send_json(200, auth_user)
                 return
             except Exception as e:
                 print(f"[API /api/user/profile error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': 'Gagal memuat profil pengguna.'})
                 return
 
         # 2c. API: /api/invezgo-usage & /api/idx-status (Cek status data engine IDX CLI)
@@ -988,14 +1126,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 return
             except Exception as e:
                 print(f"[API/technicals Error] {e}")
-                err_payload = json.dumps({'error': str(e), 'ticker': ticker}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
-                return
+                self._send_json(500, {'error': str(e), 'ticker': ticker})
                 return
 
         # 2c. API: /api/company-detail (Laporan Keuangan 5 Kuartal, Profil, KSEI, & Keterbukaan Informasi via SQLite DB)
@@ -1053,16 +1184,15 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 ('force' in query and query['force'][0].lower() in ('1', 'true', 'yes'))
                 or ('refresh' in query and query['refresh'][0].lower() in ('1', 'true', 'yes'))
             )
-            req_user_id = query.get('user_id', [None])[0] or self.headers.get('X-User-Id')
-            req_email = query.get('email', [None])[0] or self.headers.get('X-User-Email')
-            is_pro = is_user_pro_or_admin(user_id=req_user_id, email=req_email)
+            auth_user = self._get_auth_user()
+            is_pro = is_user_pro_or_admin(user_id=auth_user['id']) if auth_user else False
 
             try:
                 from db_manager import get_financial_insight_db
                 cached_rec = get_financial_insight_db(ticker)
 
                 if not is_pro:
-                    # Starter: hanya kembalikan jika sudah ada di cache DB, dan JANGAN generate AI
+                    # Starter / Guest: hanya kembalikan jika sudah ada di cache DB, dan JANGAN generate AI
                     if cached_rec and cached_rec.get("insight"):
                         res = {
                             "ticker": ticker,
@@ -1077,13 +1207,7 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 else:
                     res = get_or_generate_financial_insight(ticker, force_refresh=force)
 
-                payload = json.dumps(res, ensure_ascii=False).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                self._send_json(200, res)
                 return
             except Exception as e:
                 print(f"[API/financial-insight Error] {e}")
@@ -1136,9 +1260,8 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 ('force' in query and query['force'][0].lower() in ('1', 'true', 'yes'))
                 or ('refresh' in query and query['refresh'][0].lower() in ('1', 'true', 'yes'))
             )
-            req_user_id = query.get('user_id', [None])[0] or self.headers.get('X-User-Id')
-            req_email = query.get('email', [None])[0] or self.headers.get('X-User-Email')
-            is_pro = is_user_pro_or_admin(user_id=req_user_id, email=req_email)
+            auth_user = self._get_auth_user()
+            is_pro = is_user_pro_or_admin(user_id=auth_user['id']) if auth_user else False
 
             if force and not is_pro:
                 force = False
@@ -1167,6 +1290,16 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
 
         # 4. API: /api/ai-analysis
         if path == '/api/ai-analysis':
+            auth_user = self._get_auth_user()
+            if not auth_user:
+                self._send_json(401, {'error': 'Silakan login terlebih dahulu untuk menggunakan Analisis AI.', 'locked': True})
+                return
+
+            allowed, err_msg, rem_tokens = check_and_consume_token(user_id=auth_user['id'])
+            if not allowed:
+                self._send_json(403, {'error': err_msg, 'locked': True, 'remaining_tokens': rem_tokens})
+                return
+
             ticker = 'IHSG'
             if 'ticker' in query and query['ticker']:
                 ticker = query['ticker'][0].upper().strip()
@@ -1190,47 +1323,25 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 analysis_res = analyze_market_instrument(ticker, tech_data, force_refresh=force)
                 if isinstance(analysis_res, dict):
                     analysis_res['remaining_tokens'] = rem_tokens
-                payload = json.dumps(analysis_res, ensure_ascii=False).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                self._send_json(200, analysis_res)
                 return
             except Exception as e:
                 print(f"[API/ai-analysis Error] {e}")
-                err_payload = json.dumps({'error': str(e), 'ticker': ticker}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': str(e), 'ticker': ticker})
                 return
 
-        # 4b. API: /api/enrich-corporate-events (Trigger pengayaan ringkasan cerdas AI untuk aksi korporasi)
+        # 4b. API: /api/enrich-corporate-events (Admin Only)
         if path == '/api/enrich-corporate-events':
+            if not self._require_admin():
+                return
             try:
                 from enrich_corporate_events import enrich_all_corporate_events
                 enriched_cnt = enrich_all_corporate_events(only_upcoming=True, max_count=5)
-                payload = json.dumps({'success': True, 'enriched_count': enriched_cnt}, ensure_ascii=False).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                self._send_json(200, {'success': True, 'enriched_count': enriched_cnt})
                 return
             except Exception as e:
                 print(f"[API/enrich-corporate-events Error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': str(e)})
                 return
 
         # 5. Static Admin Console support
@@ -1340,89 +1451,65 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == '/api/ai-chat':
             try:
+                auth_user = self._get_auth_user()
+                if not auth_user:
+                    self._send_json(401, {'error': 'Sesi login diperlukan untuk menggunakan AI Chat.', 'locked': True})
+                    return
+
                 content_len = int(self.headers.get('Content-Length', 0))
                 post_body = self.rfile.read(content_len).decode('utf-8')
                 data = json.loads(post_body) if post_body else {}
                 messages = data.get('messages', [])
-                user_id = data.get('user_id') or self.headers.get('X-User-Id')
-                email = data.get('email') or self.headers.get('X-User-Email')
 
-                allowed, err_msg, rem_tokens = check_and_consume_token(user_id=user_id, email=email)
+                allowed, err_msg, rem_tokens = check_and_consume_token(user_id=auth_user['id'])
                 if not allowed:
-                    err_payload = json.dumps({'error': err_msg, 'locked': True, 'remaining_tokens': rem_tokens}).encode('utf-8')
-                    self.send_response(403)
-                    self.send_header('Content-Type', 'application/json; charset=utf-8')
-                    self.send_header('Access-Control-Allow-Origin', '*')
-                    self.send_header('Content-Length', str(len(err_payload)))
-                    self.end_headers()
-                    self.wfile.write(err_payload)
+                    self._send_json(403, {'error': err_msg, 'locked': True, 'remaining_tokens': rem_tokens})
                     return
 
                 print(f"[API POST /api/ai-chat] Memproses percakapan ({len(messages)} pesan)")
                 chat_res = run_chatbot_conversation(messages)
                 if isinstance(chat_res, dict):
                     chat_res['remaining_tokens'] = rem_tokens
-                payload = json.dumps(chat_res, ensure_ascii=False).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                self._send_json(200, chat_res)
                 return
             except Exception as e:
                 print(f"[API POST /api/ai-chat Error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': str(e)})
                 return
 
         if parsed.path == '/api/ai-analysis':
             try:
+                auth_user = self._get_auth_user()
+                if not auth_user:
+                    self._send_json(401, {'error': 'Sesi login diperlukan untuk menggunakan Analisis AI.', 'locked': True})
+                    return
+
                 content_len = int(self.headers.get('Content-Length', 0))
                 post_body = self.rfile.read(content_len).decode('utf-8')
                 data = json.loads(post_body) if post_body else {}
                 ticker = data.get('ticker', 'IHSG').upper().strip()
                 tech_data = data.get('technical', {})
                 force = bool(data.get('force', False))
-                user_id = data.get('user_id') or self.headers.get('X-User-Id')
-                email = data.get('email') or self.headers.get('X-User-Email')
 
-                allowed, err_msg, rem_tokens = check_and_consume_token(user_id=user_id, email=email)
+                allowed, err_msg, rem_tokens = check_and_consume_token(user_id=auth_user['id'])
                 if not allowed:
-                    err_payload = json.dumps({'error': err_msg, 'locked': True, 'remaining_tokens': rem_tokens}).encode('utf-8')
-                    self.send_response(403)
-                    self.send_header('Content-Type', 'application/json; charset=utf-8')
-                    self.send_header('Access-Control-Allow-Origin', '*')
-                    self.send_header('Content-Length', str(len(err_payload)))
-                    self.end_headers()
-                    self.wfile.write(err_payload)
+                    self._send_json(403, {'error': err_msg, 'locked': True, 'remaining_tokens': rem_tokens})
                     return
 
                 print(f"[API POST] Permintaan Analisis AI untuk: {ticker}")
                 analysis_res = analyze_market_instrument(ticker, tech_data, force_refresh=force)
-                payload = json.dumps(analysis_res, ensure_ascii=False).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                if isinstance(analysis_res, dict):
+                    analysis_res['remaining_tokens'] = rem_tokens
+                self._send_json(200, analysis_res)
                 return
             except Exception as e:
                 print(f"[API POST /ai-analysis Error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': str(e)})
                 return
+
+        if parsed.path == '/api/auth/logout':
+            self._send_json(200, {'success': True}, extra_headers=[('Set-Cookie', self._build_clear_session_cookie())])
+            return
 
         if parsed.path == '/api/auth/google':
             try:
@@ -1460,30 +1547,17 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 sub = token_info.get('sub') or ''
 
                 user_profile = upsert_user(email, name, picture, sub, auth_provider='google')
-                session_token = f"tok_g_{hashlib.sha256((email + str(time.time())).encode()).hexdigest()[:24]}"
+                session_token = create_session_token(user_profile['id'], email)
 
-                res_payload = json.dumps({
-                    'success': True,
-                    'user': user_profile,
-                    'token': session_token
-                }, ensure_ascii=False).encode('utf-8')
-
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(res_payload)))
-                self.end_headers()
-                self.wfile.write(res_payload)
+                self._send_json(
+                    200,
+                    {'success': True, 'user': user_profile},
+                    extra_headers=[('Set-Cookie', self._build_session_cookie(session_token))]
+                )
                 return
             except Exception as e:
                 print(f"[API /api/auth/google Error] {e}")
-                err_payload = json.dumps({'error': str(e), 'success': False}).encode('utf-8')
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(400, {'error': str(e), 'success': False})
                 return
 
         if parsed.path == '/api/auth/manual-login':
@@ -1499,42 +1573,37 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 if not password or len(password) < 4:
                     raise Exception("Password minimal 4 karakter")
 
-                db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-                con = sqlite3.connect(db_path)
+                con = _get_db_conn()
                 cur = con.cursor()
                 now_str = time.strftime('%d %b %Y, %H:%M WIB')
 
                 cur.execute("""
-                    SELECT id, username, name, email, role, tier, avatar, status, monthly_tokens, additional_tokens
+                    SELECT id, username, name, email, role, tier, avatar, status, monthly_tokens, additional_tokens, password_hash
                     FROM users
                     WHERE LOWER(email)=? OR LOWER(username)=? OR LOWER(id)=?
                 """, (username_or_email, username_or_email, username_or_email))
                 row = cur.fetchone()
 
                 if not row:
-                    # Fallback default seeding for standard admin & bisma
-                    if username_or_email in ('admin', 'admin@pintarsaham.id') and password == 'admin123':
-                        cur.execute("""
-                            INSERT INTO users (id, username, name, email, role, tier, avatar, auth_provider, status, last_login, created_at, monthly_tokens, additional_tokens)
-                            VALUES ('usr_admin', 'admin', 'Super Administrator', 'admin@pintarsaham.id', 'admin', 'institutional', 'AD', 'manual', 'active', ?, ?, 100, 0)
-                        """, (now_str, time.strftime('%Y-%m-%d')))
-                        con.commit()
-                        row = ('usr_admin', 'admin', 'Super Administrator', 'admin@pintarsaham.id', 'admin', 'institutional', 'AD', 'active', 100, 0)
-                    elif username_or_email in ('bisma', 'bismayoga432@gmail.com') and password in ('trader123', 'bisma123', 'admin123'):
-                        cur.execute("""
-                            INSERT INTO users (id, username, name, email, role, tier, avatar, auth_provider, status, last_login, created_at, monthly_tokens, additional_tokens)
-                            VALUES ('usr_bisma', 'bisma', 'Bisma Yoga', 'bismayoga432@gmail.com', 'admin', 'pro', 'BY', 'manual', 'active', ?, ?, 30, 0)
-                        """, (now_str, time.strftime('%Y-%m-%d')))
-                        con.commit()
-                        row = ('usr_bisma', 'bisma', 'Bisma Yoga', 'bismayoga432@gmail.com', 'admin', 'pro', 'BY', 'active', 30, 0)
-                    else:
-                        con.close()
-                        raise Exception("Akun tidak ditemukan. Silakan hubungi admin atau masuk melalui Google Auth.")
-
-                uid, u_uname, u_name, u_email, u_role, u_tier, u_avatar, u_status, u_m_tokens, u_a_tokens = row
-                if u_status == 'suspended':
                     con.close()
-                    raise Exception("Akun ini telah ditangguhkan (Suspended). Silakan hubungi administrator.")
+                    self._send_json(401, {'error': 'Username atau password salah.', 'success': False})
+                    return
+
+                uid, u_uname, u_name, u_email, u_role, u_tier, u_avatar, u_status, u_m_tokens, u_a_tokens, u_pw_hash = row
+                if str(u_status or 'active').lower() == 'suspended':
+                    con.close()
+                    self._send_json(403, {'error': 'Akun ini telah ditangguhkan (Suspended). Silakan hubungi administrator.', 'success': False})
+                    return
+
+                if not u_pw_hash:
+                    con.close()
+                    self._send_json(401, {'error': 'Akun ini terdaftar melalui Google. Silakan masuk via Google atau hubungi admin untuk setel password.', 'success': False})
+                    return
+
+                if not verify_password(password, u_pw_hash):
+                    con.close()
+                    self._send_json(401, {'error': 'Username atau password salah.', 'success': False})
+                    return
 
                 # Update last login
                 cur.execute("UPDATE users SET last_login=? WHERE id=?", (now_str, uid))
@@ -1550,38 +1619,32 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                     'tier': u_tier or 'starter',
                     'avatar': u_avatar or (u_name[:2].upper() if u_name else 'US'),
                     'status': u_status or 'active',
-                    'monthlyTokens': u_m_tokens if u_m_tokens is not None else (30 if u_tier == 'pro' else 0),
+                    'monthlyTokens': u_m_tokens if u_m_tokens is not None else (get_pro_monthly_quota() if u_tier == 'pro' else 0),
                     'additionalTokens': u_a_tokens if u_a_tokens is not None else 0,
                     'createdAt': time.strftime('%Y-%m-%d')
                 }
 
-                res_payload = json.dumps({'success': True, 'user': user_profile}, ensure_ascii=False).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(res_payload)))
-                self.end_headers()
-                self.wfile.write(res_payload)
+                session_token = create_session_token(uid, u_email)
+                self._send_json(
+                    200,
+                    {'success': True, 'user': user_profile},
+                    extra_headers=[('Set-Cookie', self._build_session_cookie(session_token))]
+                )
                 return
             except Exception as e:
                 print(f"[API /api/auth/manual-login Error] {e}")
-                err_payload = json.dumps({'error': str(e), 'success': False}).encode('utf-8')
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(400, {'error': str(e), 'success': False})
                 return
 
         if parsed.path == '/api/admin/settings':
+            if not self._require_admin():
+                return
             try:
                 content_len = int(self.headers.get('Content-Length', 0))
                 post_body = self.rfile.read(content_len).decode('utf-8')
                 data = json.loads(post_body) if post_body else {}
 
-                db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-                con = sqlite3.connect(db_path)
+                con = _get_db_conn()
                 now_str = time.strftime('%d %b %Y, %H:%M WIB')
 
                 if 'whatsapp' in data:
@@ -1607,40 +1670,28 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 con.close()
 
                 settings = get_system_settings()
-                out = {
+                self._send_json(200, {
                     'success': True,
                     'whatsapp': settings.get('admin_whatsapp', ''),
                     'whatsappDisplay': settings.get('admin_whatsapp_display', ''),
                     'email': settings.get('admin_email', ''),
                     'waMessageTemplate': settings.get('admin_wa_message_template', ''),
                     'proMonthlyTokens': int(settings.get('pro_monthly_tokens', 30)),
-                }
-                payload = json.dumps(out).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                })
                 return
             except Exception as e:
                 print(f"[API /api/admin/settings Error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(500, {'error': str(e)})
                 return
 
         if parsed.path == '/api/admin/reset-monthly-tokens':
+            if not self._require_admin():
+                return
             try:
                 settings = get_system_settings()
                 pro_tokens = int(settings.get('pro_monthly_tokens', 30))
 
-                db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-                con = sqlite3.connect(db_path)
+                con = _get_db_conn()
                 cur = con.cursor()
                 cur.execute("UPDATE users SET monthly_tokens=? WHERE tier='pro'", (pro_tokens,))
                 cur.execute("UPDATE users SET monthly_tokens=100 WHERE tier='institutional'")
@@ -1652,37 +1703,20 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 pro_count = cur.fetchone()[0]
                 con.close()
 
-                out = {
+                self._send_json(200, {
                     'success': True,
                     'message': f"Berhasil mereset jatah bulanan seluruh pengguna! ({pro_count} akun Pro di-reset ke {pro_tokens} token bulanan, kuota tambahan tetap aman).",
                     'proMonthlyTokens': pro_tokens
-                }
-                payload = json.dumps(out).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                })
                 return
             except Exception as e:
                 print(f"[API /api/admin/reset-monthly-tokens Error] {e}")
-                err_payload = json.dumps({'error': str(e), 'success': False}).encode('utf-8')
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
-                return
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(400, {'error': str(e), 'success': False})
                 return
 
         if parsed.path == '/api/admin/create-user':
+            if not self._require_admin():
+                return
             try:
                 import uuid
                 content_len = int(self.headers.get('Content-Length', 0))
@@ -1692,22 +1726,24 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 email = str(data.get('email', '')).strip()
                 role = str(data.get('role', 'user')).strip()
                 tier = str(data.get('tier', 'starter')).strip()
+                raw_password = str(data.get('password', '')).strip()
                 if not name or not email:
                     raise Exception("Nama dan email wajib diisi")
 
-                db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-                con = sqlite3.connect(db_path)
+                pw_hash = hash_password(raw_password) if len(raw_password) >= 4 else None
+
+                con = _get_db_conn()
                 cur = con.cursor()
                 user_id = f"usr_{uuid.uuid4().hex[:10]}"
-                monthly = 100 if tier == 'institutional' else (30 if tier == 'pro' else 0)
+                monthly = 100 if tier == 'institutional' else (get_pro_monthly_quota() if tier == 'pro' else 0)
                 cur.execute("""
-                    INSERT INTO users (id, username, name, email, role, tier, status, last_login, created_at, monthly_tokens, additional_tokens)
-                    VALUES (?, ?, ?, ?, ?, ?, 'active', datetime('now', '+7 hours'), datetime('now', '+7 hours'), ?, 0)
-                """, (user_id, email.split('@')[0], name, email, role, tier, monthly))
+                    INSERT INTO users (id, username, name, email, role, tier, status, last_login, created_at, monthly_tokens, additional_tokens, password_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, 'active', datetime('now', '+7 hours'), datetime('now', '+7 hours'), ?, 0, ?)
+                """, (user_id, email.split('@')[0], name, email, role, tier, monthly, pw_hash))
                 con.commit()
                 con.close()
 
-                res_payload = json.dumps({
+                self._send_json(200, {
                     'success': True,
                     'user': {
                         'id': user_id,
@@ -1720,25 +1756,15 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                         'monthlyTokens': monthly,
                         'additionalTokens': 0
                     }
-                }).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(res_payload)))
-                self.end_headers()
-                self.wfile.write(res_payload)
+                })
                 return
             except Exception as e:
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(400, {'error': str(e)})
                 return
 
         if parsed.path == '/api/admin/update-user':
+            if not self._require_admin():
+                return
             try:
                 content_len = int(self.headers.get('Content-Length', 0))
                 post_body = self.rfile.read(content_len).decode('utf-8')
@@ -1750,12 +1776,12 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                 add_tokens = data.get('add_tokens')
                 monthly_tokens = data.get('monthly_tokens')
                 additional_tokens = data.get('additional_tokens')
+                new_password = data.get('password')
 
                 if not user_id:
                     raise Exception("ID user wajib disertakan")
 
-                db_path = os.path.join(DATA_DIR, 'pintarsaham.db')
-                con = sqlite3.connect(db_path)
+                con = _get_db_conn()
                 cur = con.cursor()
 
                 if role:
@@ -1786,6 +1812,8 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                         cur.execute("UPDATE users SET additional_tokens = ? WHERE id=?", (int(additional_tokens), user_id))
                     except ValueError:
                         pass
+                if new_password and len(str(new_password).strip()) >= 4:
+                    cur.execute("UPDATE users SET password_hash = ? WHERE id=?", (hash_password(str(new_password).strip()), user_id))
 
                 con.commit()
 
@@ -1804,27 +1832,15 @@ class CustomHandler(http.server.SimpleHTTPRequestHandler):
                         'tier': updated_row[4] or 'starter',
                         'status': updated_row[5] or 'active',
                         'lastLogin': updated_row[6] or 'Baru saja',
-                        'monthlyTokens': updated_row[7] if updated_row[7] is not None else (30 if updated_row[4] == 'pro' else 0),
+                        'monthlyTokens': updated_row[7] if updated_row[7] is not None else (get_pro_monthly_quota() if updated_row[4] == 'pro' else 0),
                         'additionalTokens': updated_row[8] if updated_row[8] is not None else 0
                     }
 
-                res_payload = json.dumps({'success': True, 'user': updated_user}).encode('utf-8')
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(res_payload)))
-                self.end_headers()
-                self.wfile.write(res_payload)
+                self._send_json(200, {'success': True, 'user': updated_user})
                 return
             except Exception as e:
                 print(f"[API /api/admin/update-user Error] {e}")
-                err_payload = json.dumps({'error': str(e)}).encode('utf-8')
-                self.send_response(400)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('Access-Control-Allow-Origin', '*')
-                self.send_header('Content-Length', str(len(err_payload)))
-                self.end_headers()
-                self.wfile.write(err_payload)
+                self._send_json(400, {'error': str(e)})
                 return
 
         self.send_response(404)

@@ -78,8 +78,7 @@ def _get_or_start_internal_server():
 def application(environ, start_response):
     """Entry point standar WSGI untuk cPanel Phusion Passenger."""
     if _BOOT_ERROR or ps_server is None:
-        err_text = _BOOT_ERROR or "Module server gagal dimuat."
-        err_bytes = err_text.encode("utf-8")
+        err_bytes = b"Internal Server Error: Aplikasi gagal dimuat. Periksa error_app.log di server."
         start_response("500 Internal Server Error", [
             ("Content-Type", "text/plain; charset=utf-8"),
             ("Content-Length", str(len(err_bytes)))
@@ -133,7 +132,7 @@ def application(environ, start_response):
     except Exception:
         runtime_err = traceback.format_exc()
         _write_log("=== RUNTIME ERROR ===\n" + runtime_err)
-        err_msg = runtime_err.encode("utf-8")
+        err_msg = b"Internal Server Error. Silakan coba beberapa saat lagi."
         start_response("500 Internal Server Error", [
             ("Content-Type", "text/plain; charset=utf-8"),
             ("Content-Length", str(len(err_msg)))
